@@ -2,18 +2,20 @@
 //! self-hosted book tracker.
 
 pub mod auth;
+pub mod user;
 
 use std::{
     fmt::{self, Display, Formatter},
     sync::Arc,
 };
 
+use arc_swap::ArcSwap;
 use futures_util::{Stream, TryStreamExt};
 use mime::Mime;
 use novelnote_core::User;
 pub use reqwest::{self, Url};
 use reqwest::{
-    Response, StatusCode,
+    RequestBuilder, Response, StatusCode,
     header::{ACCEPT, CONTENT_TYPE, HeaderValue},
 };
 use rkyv::{
@@ -27,6 +29,7 @@ use rkyv::{
 use thiserror::Error;
 
 pub use crate::auth::Auth;
+use crate::user::GetUserError;
 
 /// Media type for [`rkyv`] values.
 const RKYV: HeaderValue = HeaderValue::from_static("application/rkyv");
@@ -90,11 +93,16 @@ impl Client {
     ///
     /// Panics if the `path` is not a valid URL when joined with the `base_url`.
     async fn get(&self, path: &str) -> Result<Response, reqwest::Error> {
-        self.client
-            .get(self.url(path))
-            .header(ACCEPT, RKYV)
-            .send()
-            .await
+        self.get_request(path).send().await
+    }
+
+    /// Construct a `GET` request to the `path`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `path` is not a valid URL when joined with the `base_url`.
+    fn get_request(&self, path: &str) -> RequestBuilder {
+        self.client.get(self.url(path)).header(ACCEPT, RKYV)
     }
 
     /// Send a `POST` request with a body to the `path`.
@@ -133,35 +141,76 @@ impl Client {
     }
 }
 
-/// NovelNote HTTP client for routes that require authentication.
+/// NovelNote HTTP API client for routes that require authentication.
 ///
 /// Cheap to clone as [`Arc`]s are used internally.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedClient {
     /// Inner client.
-    #[expect(dead_code, reason = "future use")]
     client: Client,
 
     /// Authentication token this client authenticates itself with, if not using cookies.
     token: Option<Arc<str>>,
 
     /// User authenticated as.
-    user: Arc<User>,
+    user: Arc<ArcSwap<User>>,
 }
 
 impl AuthenticatedClient {
-    /// Returns the [`User`] that this client is authenticated as.
-    #[must_use]
-    pub fn authenticated_user(&self) -> &User {
-        &self.user
+    /// Create a new [`AuthenticatedClient`], determining if the [`Client`] is authenticated by
+    /// getting the authenticated [`User`].
+    ///
+    /// If a `token` is not provided, an `HttpOnly` cookie set by the server is required for
+    /// authentication. If the [`reqwest::Client`] the [`Client`] was created with does not have a
+    /// cookie store enabled (or provided by a browser), this method will fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request to get the authenticated [`User`] cannot be sent, the
+    /// response body cannot be deserialized, the client is not authenticated, or the server
+    /// returned an unexpected response.
+    pub async fn new(client: Client, token: Option<&str>) -> Result<Self, GetUserError> {
+        let user = user::get(&client, token).await?;
+        Ok(Self::from_user(client, token, user))
     }
 
-    /// Returns the authentication token this client authenticates itself with.
+    /// Assume the [`Client`] is authenticated, and create a new [`AuthenticatedClient`] from an
+    /// existing [`User`] value.
+    fn from_user(client: Client, token: Option<&str>, user: User) -> Self {
+        Self {
+            client,
+            token: token.map(Arc::from),
+            user: Arc::new(ArcSwap::from_pointee(user)),
+        }
+    }
+
+    /// Get a reference to the stored [`User`] this client is authenticated as.
+    #[must_use]
+    pub fn authenticated_user(&self) -> Arc<User> {
+        self.user.load_full()
+    }
+
+    /// Update the [`User`] this client is authenticated as.
+    ///
+    /// Returns an [`Arc`] referencing the new value.
+    fn set_authenticated_user(&self, user: User) -> Arc<User> {
+        let user = Arc::new(user);
+        self.user.store(Arc::clone(&user));
+        user
+    }
+
+    /// Get the authentication token this client authenticates itself with.
     ///
     /// Returns [`None`] if this client is using cookie based authentication.
     #[must_use]
     pub fn authentication_token(&self) -> Option<&str> {
         self.token.as_deref()
+    }
+
+    /// `/api/user` routes.
+    #[must_use]
+    pub const fn user(&self) -> user::User<'_> {
+        user::User { client: self }
     }
 }
 
@@ -317,15 +366,22 @@ mod tests {
         time::Duration,
     };
 
-    use novelnote_database::Database;
+    use novelnote_database::{
+        Database,
+        sessions::NewSession,
+        users::{Authentication, NewUser},
+    };
     use novelnote_server::{BindAddress, SecretKey, Server};
     use tempfile::TempDir;
     use tokio::sync::oneshot;
     use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
 
     use super::*;
 
     pub(crate) type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+    pub(crate) const STRONG_PASSWORD: &str = "octane slam pushover blah";
 
     /// Bind a [`Server`] to a Unix domain socket at `path` in a temporary directory, connect a
     /// [`Client`] to it, and execute the closure.
@@ -368,6 +424,43 @@ mod tests {
         temp_dir.close()?;
 
         Ok(response)
+    }
+
+    pub(crate) async fn with_authenticated_client<T>(
+        path: impl AsRef<Path>,
+        f: impl AsyncFnOnce(AuthenticatedClient, Database) -> T,
+    ) -> Result<T, BoxedError> {
+        let database = Database::open_in_memory(1).await?;
+
+        let user_id = Uuid::nil();
+        let user = User {
+            id: user_id,
+            username: "test".parse()?,
+            display_name: None,
+        };
+        let new_user = NewUser {
+            user: user.clone(),
+            email: None,
+            authentication: Authentication::Oidc("test".to_owned()),
+        };
+        database.users().insert(new_user).await?;
+
+        let session = NewSession {
+            id: Uuid::from_u128(1),
+            user_id,
+            ip_address: None,
+            user_agent: None,
+            expires_in: Duration::from_secs(60),
+        };
+        database.sessions().insert(session).await?;
+
+        with_client(path, database.clone(), async |client| {
+            // Predetermined token using zeroed key and session ID of 1.
+            let token = "/LpbYPinv+Dd7CfdiHHhNVmLd16VphxYJolIHj8LTITrZ4mipjjlS6TrehF0";
+            let client = AuthenticatedClient::from_user(client, Some(token), user);
+            Ok(f(client, database).await)
+        })
+        .await?
     }
 
     #[tokio::test]

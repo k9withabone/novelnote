@@ -1,7 +1,5 @@
 //! `/api/auth` routes and responses.
 
-use std::sync::Arc;
-
 pub use novelnote_core::user::{PasswordScore, WeakPasswordError};
 use novelnote_core::{
     Secret,
@@ -90,11 +88,11 @@ impl Auth<'_> {
         match response.status() {
             StatusCode::CREATED if response.is_rkyv() => {
                 let Authenticated { user, token } = response.rkyv().await?;
-                Ok(AuthenticatedClient {
-                    client: self.client.clone(),
-                    token: (!cookie_authentication).then(|| Arc::from(token)),
-                    user: Arc::new(user),
-                })
+                Ok(AuthenticatedClient::from_user(
+                    self.client.clone(),
+                    (!cookie_authentication).then_some(&token),
+                    user,
+                ))
             }
             StatusCode::BAD_REQUEST if response.is_rkyv() => {
                 Err(response.rkyv::<InvalidSignupCredentials>().await?.into())
@@ -128,11 +126,11 @@ impl Auth<'_> {
         match response.status() {
             StatusCode::OK if response.is_rkyv() => {
                 let Authenticated { user, token } = response.rkyv().await?;
-                Ok(AuthenticatedClient {
-                    client: self.client.clone(),
-                    token: (!cookie_authentication).then(|| Arc::from(token)),
-                    user: Arc::new(user),
-                })
+                Ok(AuthenticatedClient::from_user(
+                    self.client.clone(),
+                    (!cookie_authentication).then_some(&token),
+                    user,
+                ))
             }
             StatusCode::UNAUTHORIZED => Err(LoginError::InvalidCredentials),
             _ => Err(UnexpectedError::new(response).await.into()),
@@ -211,11 +209,9 @@ mod tests {
 
     use novelnote_database::Database;
 
-    use crate::tests::{BoxedError, with_client};
+    use crate::tests::{BoxedError, STRONG_PASSWORD, with_client};
 
     use super::*;
-
-    const STRONG_PASSWORD: &str = "octane slam pushover blah";
 
     mod score_password {
         use super::*;
@@ -310,7 +306,7 @@ mod tests {
                 async |client| client.auth().signup(&credentials, false).await,
             )
             .await??
-            .user;
+            .authenticated_user();
 
             assert_eq!(
                 (&user.username, &user.display_name),
@@ -494,7 +490,7 @@ mod tests {
                 })
                 .await??;
 
-            assert_eq!(client.user.username, username);
+            assert_eq!(client.user.load().username, username);
 
             Ok(())
         }
