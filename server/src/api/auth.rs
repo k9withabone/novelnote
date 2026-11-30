@@ -21,7 +21,7 @@ use novelnote_core::{
     },
 };
 use novelnote_database::{
-    ExecuteError,
+    Database, ExecuteError,
     sessions::{self, NewSession},
     users::{self, Authentication, NewUser},
 };
@@ -59,6 +59,7 @@ pub(super) fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(score_password_strength))
         .routes(routes!(signup))
         .routes(routes!(login))
+        .routes(routes!(logout))
 }
 
 /// [`tower::Layer`] for applying middleware to routes requiring authentication.
@@ -150,29 +151,18 @@ async fn middleware(
     mut request: Request,
     next: Next,
 ) -> Result<(PrivateCookieJar, Response), (PrivateCookieJar, AuthenticationError)> {
-    // Parse session ID from session cookie.
-    let session_cookie = if let Some(cookie) = cookies.get(SESSION_COOKIE) {
-        if let Ok(session_id) = cookie.value().parse() {
-            Some((cookie, session_id))
-        } else {
-            return Err((cookies.remove(cookie), AuthenticationError::CookieParse));
-        }
-    } else {
-        None
-    };
+    let session_cookie = cookies.get(SESSION_COOKIE);
 
-    // If bearer token and session cookie are both set, make sure they match.
-    let (session_id, session_cookie) = match (token, session_cookie) {
-        (None, None) => return Err((cookies, AuthenticationError::Missing)),
-        (None, Some((cookie, session_id))) => (session_id, Some(cookie)),
-        (Some(Token::Session(session_id)), None) => (session_id, None),
-        (Some(Token::Session(token_session_id)), Some((cookie, cookie_session_id))) => {
-            if token_session_id == cookie_session_id {
-                (token_session_id, Some(cookie))
-            } else {
-                return Err((cookies.remove(cookie), AuthenticationError::Mismatch));
+    // Session ID from token or session cookie, remove session cookie if it cannot be parsed.
+    let Token::Session(session_id) = match session_token(token, session_cookie.as_ref()) {
+        Ok(token) => token,
+        Err(error @ AuthenticationError::CookieParse) => {
+            if let Some(cookie) = session_cookie {
+                cookies = cookies.remove(cookie);
             }
+            return Err((cookies, error));
         }
+        Err(error) => return Err((cookies, error)),
     };
 
     // Get the user ID for the session, checking if the session has expired and update it if not.
@@ -207,6 +197,33 @@ async fn middleware(
     Ok((cookies, next.run(request).await))
 }
 
+/// Get the session [`Token`] from the bearer token or session cookie.
+///
+/// # Errors
+///
+/// Returns an error if the session `cookie` value could not be parsed as a [`Uuid`], neither
+/// the bearer `token` or session `cookie` are present, or, if both are present, they do not match.
+fn session_token(
+    token: Option<Token>,
+    cookie: Option<&Cookie<'static>>,
+) -> Result<Token, AuthenticationError> {
+    let cookie_id = cookie.map(|cookie| cookie.value().parse()).transpose()?;
+
+    match (token, cookie_id) {
+        (None, None) => Err(AuthenticationError::Missing),
+        (None, Some(session_id)) | (Some(Token::Session(session_id)), None) => {
+            Ok(Token::Session(session_id))
+        }
+        (Some(Token::Session(token_session_id)), Some(cookie_session_id)) => {
+            if token_session_id == cookie_session_id {
+                Ok(Token::Session(token_session_id))
+            } else {
+                Err(AuthenticationError::Mismatch)
+            }
+        }
+    }
+}
+
 /// Error returned when the authentication [`middleware()`] fails.
 ///
 /// Can also be used as a response in an [`OpenApi`](utoipa::openapi::OpenApi) document.
@@ -231,6 +248,12 @@ pub(super) enum AuthenticationError {
 impl AuthenticationError {
     /// Name used when referencing this response in the OpenAPI document.
     const RESPONSE_NAME: &str = "AuthenticationError";
+}
+
+impl From<uuid::Error> for AuthenticationError {
+    fn from(_value: uuid::Error) -> Self {
+        Self::CookieParse
+    }
 }
 
 impl From<ExecuteError> for AuthenticationError {
@@ -634,6 +657,51 @@ impl IntoResponse for LoginError {
             }
         }
         .into_response()
+    }
+}
+
+/// Logout
+///
+/// Log out of the authenticated user session.
+///
+/// If set, removes the `HttpOnly` cookie used for authentication.
+#[utoipa::path(
+    post,
+    path = "/logout",
+    tag = TAG,
+    security(("cookie" = []), ("bearer_token" = [])),
+    responses(
+        (status = OK, description = "Log out successful, session deleted."),
+        AuthenticationError,
+        InternalServerErrorResponse,
+    ),
+)]
+#[expect(
+    clippy::result_large_err,
+    reason = "cookie jar required in all responses"
+)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn logout(
+    State(database): State<Database>,
+    mut cookies: PrivateCookieJar,
+    token: Option<Token>,
+) -> Result<PrivateCookieJar, (PrivateCookieJar, AuthenticationError)> {
+    let session_cookie = cookies.get(SESSION_COOKIE);
+
+    let token = session_token(token, session_cookie.as_ref());
+
+    if let Some(cookie) = session_cookie {
+        cookies = cookies.remove(cookie);
+    }
+
+    let Token::Session(session_id) = match token {
+        Ok(token) => token,
+        Err(error) => return Err((cookies, error)),
+    };
+
+    match database.sessions().delete(session_id).await {
+        Ok(()) => Ok(cookies),
+        Err(error) => Err((cookies, error.into())),
     }
 }
 
