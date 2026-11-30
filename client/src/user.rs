@@ -5,7 +5,9 @@ use std::sync::Arc;
 use reqwest::StatusCode;
 use thiserror::Error;
 
-use crate::{AuthenticatedClient, Client, DeserializeError, ResponseExt, UnexpectedError};
+use crate::{
+    AuthenticatedClient, Client, DeserializeError, RequestBuilderExt, ResponseExt, UnexpectedError,
+};
 
 /// A [`AuthenticatedClient`] wrapper for `/api/user` routes.
 #[derive(Debug, Clone, Copy)]
@@ -47,11 +49,11 @@ pub(crate) async fn get(
     client: &Client,
     token: Option<&str>,
 ) -> Result<novelnote_core::User, GetUserError> {
-    let mut request = client.get_request("api/user");
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    let response = request.send().await?;
+    let response = client
+        .get_request("api/user")
+        .bearer_token(token)
+        .send()
+        .await?;
 
     match response.status() {
         StatusCode::OK if response.is_rkyv() => Ok(response.rkyv().await?),

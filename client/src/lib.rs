@@ -102,7 +102,16 @@ impl Client {
     ///
     /// Panics if the `path` is not a valid URL when joined with the `base_url`.
     fn get_request(&self, path: &str) -> RequestBuilder {
-        self.client.get(self.url(path)).header(ACCEPT, RKYV)
+        self.client.get(self.url(path)).accept_rkyv()
+    }
+
+    /// Construct a `POST` request without a body to the `path`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `path` is not a valid URL when joined with the `base_url`.
+    fn post_request(&self, path: &str) -> RequestBuilder {
+        self.client.post(self.url(path)).accept_rkyv()
     }
 
     /// Send a `POST` request with a body to the `path`.
@@ -123,7 +132,7 @@ impl Client {
 
         self.client
             .post(self.url(path))
-            .header(ACCEPT, RKYV)
+            .accept_rkyv()
             .header(CONTENT_TYPE, RKYV)
             .body(bytes)
             .send()
@@ -207,10 +216,48 @@ impl AuthenticatedClient {
         self.token.as_deref()
     }
 
+    /// Log out of the authenticated session.
+    ///
+    /// On success, the session is deleted and all clones of this [`AuthenticatedClient`] will no
+    /// longer be useful.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request cannot be sent, the response body cannot be deserialized,
+    /// the client is no longer authenticated, or the server returned an unexpected response.
+    pub async fn logout(self) -> Result<(), LogoutError> {
+        let response = self.post("api/auth/logout").await?;
+
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::UNAUTHORIZED if response.is_text() => {
+                Err(LogoutError::Unauthorized(response.text().await?))
+            }
+            _ => Err(UnexpectedError::new(response).await.into()),
+        }
+    }
+
     /// `/api/user` routes.
     #[must_use]
     pub const fn user(&self) -> user::User<'_> {
         user::User { client: self }
+    }
+
+    /// Send a `POST` request without a body to the `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request cannot be sent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `path` is not a valid URL when joined with the `base_url`.
+    async fn post(&self, path: &str) -> Result<Response, reqwest::Error> {
+        self.client
+            .post_request(path)
+            .bearer_token(self.token.as_ref())
+            .send()
+            .await
     }
 }
 
@@ -224,6 +271,22 @@ pub enum HealthCheckError {
     /// Server responded with `500 Internal Server Error`, server restart recommended.
     #[error("a server component is having issues, server restart recommended")]
     InternalServerError,
+
+    /// Unexpected response from the server.
+    #[error("unexpected response from the server")]
+    Unexpected(#[from] UnexpectedError),
+}
+
+/// Error returned when [`AuthenticatedClient::logout()`] fails.
+#[derive(Error, Debug)]
+pub enum LogoutError {
+    /// Error sending request.
+    #[error("error sending request")]
+    Send(#[from] reqwest::Error),
+
+    /// [`AuthenticatedClient`] is no longer authenticated.
+    #[error("client is not authenticated: {0}")]
+    Unauthorized(String),
 
     /// Unexpected response from the server.
     #[error("unexpected response from the server")]
@@ -284,6 +347,29 @@ pub enum PostError {
     /// Error sending request.
     #[error("error sending request")]
     Send(#[from] reqwest::Error),
+}
+
+/// Extension trait for [`RequestBuilder`].
+trait RequestBuilderExt {
+    /// Add an `Accept` header set to `application/rkyv`.
+    fn accept_rkyv(self) -> Self;
+
+    /// Optionally add an `Authorization` header with a bearer token.
+    fn bearer_token(self, token: Option<impl Display>) -> Self;
+}
+
+impl RequestBuilderExt for RequestBuilder {
+    fn accept_rkyv(self) -> Self {
+        self.header(ACCEPT, RKYV)
+    }
+
+    fn bearer_token(self, token: Option<impl Display>) -> Self {
+        if let Some(token) = token {
+            self.bearer_auth(token)
+        } else {
+            self
+        }
+    }
 }
 
 /// Extension trait for [`Response`].
