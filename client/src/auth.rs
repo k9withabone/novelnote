@@ -422,10 +422,7 @@ mod tests {
 
             let (ready_sender, ready_receiver) = oneshot::channel();
             let cancellation_token = CancellationToken::new();
-            let server = tokio::spawn(server.run(
-                ready_sender,
-                cancellation_token.child_token().cancelled_owned(),
-            ));
+            let server = tokio::spawn(server.run(ready_sender, cancellation_token.child_token()));
 
             let client = reqwest::Client::builder().unix_socket(path).build()?;
             let client = Client::new(client, "http://example.com".parse()?);

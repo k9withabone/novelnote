@@ -29,8 +29,9 @@ rkyv.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 time = "0.3.55"
-tokio = { workspace = true, features = ["fs", "net", "sync"] }
+tokio = { workspace = true, features = ["fs", "net", "sync", "time"] }
 tokio-stream.workspace = true
+tokio-util.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["fs", "timeout", "trace"] }
 tracing.workspace = true

@@ -345,7 +345,7 @@ async fn run_servers(
     let child_token = cancellation_token.child_token();
     let http_server = async {
         info!("starting HTTP server");
-        tokio::spawn(http_server.run(ready_sender, child_token.cancelled_owned()))
+        tokio::spawn(http_server.run(ready_sender, child_token))
             .await
             .wrap_err("HTTP server panicked")?
             .wrap_err("error with HTTP server")

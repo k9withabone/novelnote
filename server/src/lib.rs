@@ -8,6 +8,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::pin,
     sync::Arc,
     time::Duration,
 };
@@ -21,14 +22,20 @@ use axum_extra::extract::cookie;
 use itertools::{Either, Itertools};
 use novelnote_database::Database;
 use thiserror::Error;
-use tokio::{net::TcpListener, sync::oneshot};
+use tokio::{
+    net::TcpListener,
+    select,
+    sync::oneshot,
+    time::{MissedTickBehavior, interval},
+};
+use tokio_util::sync::CancellationToken;
 use tower::util::MapRequestLayer;
 use tower_http::{
     services::ServeDir,
     timeout::TimeoutLayer,
     trace::{HttpMakeClassifier, MakeSpan, TraceLayer},
 };
-use tracing::{debug_span, info, instrument};
+use tracing::{debug, debug_span, error, info, instrument};
 use tracing_error::TracedError;
 
 use crate::api::AuthConfig;
@@ -87,14 +94,11 @@ impl Server {
             asset_directory = %self.asset_directory.display(),
         ),
     )]
-    pub async fn run<F>(
+    pub async fn run(
         self,
         ready_sender: oneshot::Sender<()>,
-        shutdown_signal: F,
-    ) -> Result<(), TracedError<ServerError>>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
+        cancellation_token: CancellationToken,
+    ) -> Result<(), TracedError<ServerError>> {
         let Self {
             bind_address,
             trusted_proxies,
@@ -111,7 +115,7 @@ impl Server {
                 secret_key,
                 session_length,
             },
-            database,
+            database: database.clone(),
         };
 
         let router = Router::new()
@@ -128,13 +132,40 @@ impl Server {
             .fallback_service(ServeDir::new(asset_directory))
             .with_state(state);
 
-        match bind_address {
-            BindAddress::Tcp(socket_address) => {
-                bind_tcp(socket_address, router, ready_sender, shutdown_signal).await?;
-            }
+        let child_token = cancellation_token.child_token();
+        let mut session_cleanup =
+            tokio::spawn(async move { session_cleanup(&database, &child_token).await });
+
+        let mut serve = pin!(match bind_address {
+            BindAddress::Tcp(socket_address) => Either::Left(bind_tcp(
+                socket_address,
+                router,
+                ready_sender,
+                cancellation_token.child_token(),
+            )),
             #[cfg(unix)]
-            BindAddress::Unix(path) => {
-                bind_unix(path, router, ready_sender, shutdown_signal).await?;
+            BindAddress::Unix(path) => Either::Right(bind_unix(
+                path,
+                router,
+                ready_sender,
+                cancellation_token.child_token(),
+            )),
+        });
+
+        // Wait for `serve` to finish, ok if `session_cleanup` panics.
+        select! {
+            result = &mut serve => {
+                cancellation_token.cancel();
+                if let Err(error) = session_cleanup.await {
+                    error!(?error, "session cleanup interval panicked");
+                }
+                result?;
+            }
+            result = &mut session_cleanup => {
+                if let Err(error) = result {
+                    error!(?error, "session cleanup interval panicked");
+                }
+                serve.await?;
             }
         }
 
@@ -152,7 +183,7 @@ async fn bind_tcp(
     socket_address: SocketAddr,
     router: Router,
     ready_sender: oneshot::Sender<()>,
-    shutdown_signal: impl Future<Output = ()> + Send + 'static,
+    cancellation_token: CancellationToken,
 ) -> Result<(), ServerError> {
     let listener = TcpListener::bind(socket_address)
         .await
@@ -169,7 +200,7 @@ async fn bind_tcp(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal);
+    .with_graceful_shutdown(cancellation_token.cancelled_owned());
 
     info!("listening on {address}");
 
@@ -195,10 +226,10 @@ async fn bind_unix(
     path: PathBuf,
     router: Router,
     ready_sender: oneshot::Sender<()>,
-    shutdown_signal: impl Future<Output = ()> + Send + 'static,
+    cancellation_token: CancellationToken,
 ) -> Result<(), ServerError> {
     use tokio::net::UnixListener;
-    use tracing::{debug, warn};
+    use tracing::warn;
 
     let listener = match UnixListener::bind(&path) {
         Ok(listener) => listener,
@@ -224,7 +255,8 @@ async fn bind_unix(
         }
     };
 
-    let serve = axum::serve(listener, router).with_graceful_shutdown(shutdown_signal);
+    let serve =
+        axum::serve(listener, router).with_graceful_shutdown(cancellation_token.cancelled_owned());
 
     info!("listening at `{}`", path.display());
 
@@ -243,6 +275,27 @@ async fn bind_unix(
     }
 
     Ok(())
+}
+
+/// Start an [`Interval`](tokio::time::Interval) that deletes expired sessions once an hour.
+///
+/// Runs until the `cancellation_token` is [`cancelled`](CancellationToken::cancel());
+#[instrument(level = "trace", skip_all)]
+async fn session_cleanup(database: &Database, cancellation_token: &CancellationToken) {
+    let mut interval = interval(Duration::from_hours(1));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        select! {
+            _ = interval.tick() => {
+                debug!("deleting expired sessions");
+                if let Err(error) = database.sessions().delete_expired().await {
+                    error!(?error, "error deleting expired sessions");
+                }
+            }
+            () = cancellation_token.cancelled() => break,
+        }
+    }
 }
 
 /// Error returned from [`Server::run()`].
