@@ -700,7 +700,8 @@ async fn logout(
     };
 
     match database.sessions().delete(session_id).await {
-        Ok(_) => Ok(cookies),
+        Ok(true) => Ok(cookies),
+        Ok(false) => Err((cookies, AuthenticationError::Expired)),
         Err(error) => Err((cookies, error.into())),
     }
 }
