@@ -157,8 +157,8 @@ async fn middleware(
     let Token::Session(session_id) = match session_token(token, session_cookie.as_ref()) {
         Ok(token) => token,
         Err(error @ AuthenticationError::CookieParse) => {
-            if let Some(cookie) = session_cookie {
-                cookies = cookies.remove(cookie);
+            if session_cookie.is_some() {
+                cookies = cookies.remove(removal_cookie());
             }
             return Err((cookies, error));
         }
@@ -178,8 +178,8 @@ async fn middleware(
     {
         Ok(Some(user_id)) => user_id,
         Ok(None) => {
-            if let Some(cookie) = session_cookie {
-                cookies = cookies.remove(cookie);
+            if session_cookie.is_some() {
+                cookies = cookies.remove(removal_cookie());
             }
             return Err((cookies, AuthenticationError::Expired));
         }
@@ -690,8 +690,8 @@ async fn logout(
 
     let token = session_token(token, session_cookie.as_ref());
 
-    if let Some(cookie) = session_cookie {
-        cookies = cookies.remove(cookie);
+    if session_cookie.is_some() {
+        cookies = cookies.remove(removal_cookie());
     }
 
     let Token::Session(session_id) = match token {
@@ -789,6 +789,15 @@ fn cookie(session_id: &Uuid, max_age: Duration) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE, session_id.as_simple().to_string()))
         .http_only(true)
         .max_age(max_age.try_into().unwrap_or(SignedDuration::MAX))
+        .secure(true)
+        .path("/")
+        .build()
+}
+
+/// Construct a removal [`Cookie`] for the session ID cookie.
+fn removal_cookie() -> Cookie<'static> {
+    Cookie::build(SESSION_COOKIE)
+        .http_only(true)
         .secure(true)
         .path("/")
         .build()
