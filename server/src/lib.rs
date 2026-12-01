@@ -288,9 +288,15 @@ async fn session_cleanup(database: &Database, cancellation_token: &CancellationT
     loop {
         select! {
             _ = interval.tick() => {
-                debug!("deleting expired sessions");
-                if let Err(error) = database.sessions().delete_expired().await {
-                    error!(?error, "error deleting expired sessions");
+                match database.sessions().delete_expired().await {
+                    Ok(deleted) => {
+                        if deleted > 0 {
+                            debug!("deleted {deleted} expired sessions");
+                        }
+                    }
+                    Err(error) => {
+                        error!(?error, "error deleting expired sessions");
+                    }
                 }
             }
             () = cancellation_token.cancelled() => break,
