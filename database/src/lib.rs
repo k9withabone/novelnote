@@ -128,7 +128,7 @@ impl Database {
     // Takes a string for the path because it is used as a SQL parameter.
     #[instrument(level = "trace", skip(self))]
     pub async fn backup(&self, path: String) -> Result<(), ExecuteError> {
-        self.execute("VACUUM INTO ?1", path).await
+        self.execute("VACUUM INTO ?1", path).await.map(|_| ())
     }
 
     /// Interact with the `users` table.
@@ -145,14 +145,16 @@ impl Database {
 
     /// Execute a single SQL statement.
     ///
+    /// Returns the number of rows changed, inserted, or deleted.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database is closed or SQLite returned an error.
-    async fn execute<P>(&self, sql: &'static str, params: P) -> Result<(), ExecuteError>
+    async fn execute<P>(&self, sql: &'static str, params: P) -> Result<usize, ExecuteError>
     where
         P: AsParams + Send + 'static,
     {
-        self.call(move |connection| connection.execute(sql, params.as_params()).map(|_| ()))
+        self.call(move |connection| connection.execute(sql, params.as_params()))
             .await?
             .map_err(ExecuteError::from_rusqlite)
     }
@@ -448,14 +450,14 @@ trait RusqliteConnectionExt {
 
     /// Execute a cached SQL statement.
     ///
+    /// Returns the number of rows changed, inserted, or deleted.
+    ///
     /// # Errors
     ///
     /// Returns an error if binding the parameters fails, the executed statement returns rows, or SQLite
     /// returns an error.
-    fn execute_cached(&self, sql: &str, params: impl AsParams) -> Result<(), rusqlite::Error> {
-        self.prepare_cached(sql)?
-            .execute(params.as_params())
-            .map(|_| ())
+    fn execute_cached(&self, sql: &str, params: impl AsParams) -> Result<usize, rusqlite::Error> {
+        self.prepare_cached(sql)?.execute(params.as_params())
     }
 
     /// Execute a SQL query that returns multiple rows.

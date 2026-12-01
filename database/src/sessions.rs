@@ -110,23 +110,29 @@ impl Sessions<'_> {
 
     /// Delete a session from the database.
     ///
+    /// Returns `Ok(true)` if the session was deleted, and `Ok(false)` if the session did not exist.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database is closed or SQLite returned an error.
     #[instrument(level = "trace", skip(self))]
-    pub async fn delete(&self, id: Uuid) -> Result<(), ExecuteError> {
-        self.database
+    pub async fn delete(&self, id: Uuid) -> Result<bool, ExecuteError> {
+        let deleted = self
+            .database
             .execute("DELETE FROM sessions WHERE id = ?1", id)
-            .await
+            .await?;
+        Ok(deleted >= 1)
     }
 
     /// Delete all expired sessions from the database.
     ///
+    /// Returns the number of sessions deleted.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database is closed or SQLite returned an error.
     #[instrument(level = "trace", skip(self))]
-    pub async fn delete_expired(&self) -> Result<(), ExecuteError> {
+    pub async fn delete_expired(&self) -> Result<usize, ExecuteError> {
         self.database
             .execute("DELETE FROM sessions WHERE expires <= unixepoch('now')", ())
             .await
@@ -310,7 +316,7 @@ mod tests {
         database.sessions().insert(session).await?;
         assert_eq!(database.sessions().by_user_id(user_id).await?.len(), 1);
 
-        database.users().delete(user_id).await?;
+        assert!(database.users().delete(user_id).await?);
         assert_eq!(database.sessions().by_user_id(user_id).await?, []);
 
         Ok(())
@@ -395,7 +401,7 @@ mod tests {
             Some((ip_address, user_agent, expires_in.fieldwise())),
         );
 
-        database.sessions().delete(session_id).await?;
+        assert!(database.sessions().delete(session_id).await?);
         assert_eq!(
             database
                 .sessions()
@@ -498,8 +504,20 @@ mod tests {
             })
             .await??;
 
-        database.sessions().delete_expired().await?;
-        assert_eq!(database.sessions().by_user_id(user_id).await?, []);
+        database
+            .sessions()
+            .insert(NewSession {
+                id: Uuid::from_u128(2),
+                user_id,
+                ip_address: None,
+                user_agent: None,
+                expires_in: Duration::from_mins(10),
+            })
+            .await?;
+
+        assert_eq!(database.sessions().delete_expired().await?, 1);
+        // Unexpired session should remain.
+        assert_eq!(database.sessions().by_user_id(user_id).await?.len(), 1);
 
         Ok(())
     }

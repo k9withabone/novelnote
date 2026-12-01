@@ -124,14 +124,18 @@ impl Users<'_> {
 
     /// Delete a user from the database.
     ///
+    /// Returns `Ok(true)` if the user was deleted, and `Ok(false)` if the user did not exist.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database is closed or SQLite returned an error.
     #[instrument(level = "trace", skip(self))]
-    pub async fn delete(&self, id: Uuid) -> Result<(), ExecuteError> {
-        self.database
+    pub async fn delete(&self, id: Uuid) -> Result<bool, ExecuteError> {
+        let deleted = self
+            .database
             .execute("DELETE FROM users WHERE id = ?1", id)
-            .await
+            .await?;
+        Ok(deleted >= 1)
     }
 }
 
@@ -371,7 +375,7 @@ mod tests {
 
         assert_eq!(database.users().by_id(id).await?, Some(new_user.user));
 
-        database.users().delete(id).await?;
+        assert!(database.users().delete(id).await?);
         assert_eq!(database.users().by_id(id).await?, None);
 
         Ok(())
