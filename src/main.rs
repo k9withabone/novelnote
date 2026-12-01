@@ -365,7 +365,7 @@ async fn run_servers(
 
     #[cfg(unix)]
     spawn_blocking(|| {
-        if sd_notify::booted().unwrap_or_default()
+        if notify_socket_exists()
             && ready_receiver.blocking_recv().is_ok()
             && let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Ready])
         {
@@ -403,7 +403,7 @@ async fn shutdown_signal(cancellation_token: CancellationToken) {
 
     #[cfg(unix)]
     let sd_notify = spawn_blocking(|| {
-        if sd_notify::booted().unwrap_or_default()
+        if notify_socket_exists()
             && let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Stopping])
         {
             tracing::warn!(%error, "error sending stopping notification to systemd");
@@ -414,6 +414,20 @@ async fn shutdown_signal(cancellation_token: CancellationToken) {
 
     #[cfg(unix)]
     sd_notify.await.expect("sd_notify panicked");
+}
+
+/// Check if the `NOTIFY_SOCKET` environment variable is set and is a path pointing to a socket.
+#[cfg(unix)]
+fn notify_socket_exists() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    if let Some(socket) = std::env::var_os("NOTIFY_SOCKET")
+        && let Ok(metadata) = std::fs::metadata(socket)
+    {
+        metadata.file_type().is_socket()
+    } else {
+        false
+    }
 }
 
 /// Communicate with the admin socket.
